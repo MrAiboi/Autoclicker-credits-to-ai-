@@ -1,0 +1,375 @@
+// ============================================
+//    MR AIBOI'S AUTO CLICKER (v2)
+//    - Max speed raised to 1000 cps (1ms)
+//    - Warning banner: 600+ cps may crash the page
+//    - Pure black theme, 2x panel size
+//    - Worker-timed w/ fallback, draggable,
+//      C = start, X = stop, ↑ faster, ↓ slower
+// ============================================
+(function() {
+    if (window.__acCleanup) {
+        try { window.__acCleanup(); } catch (e) {}
+    }
+
+    // ---- config ----
+    const MIN_DELAY = 1;       // fastest allowed = 1000 clicks/sec
+    const MAX_DELAY = 1000;    // slowest allowed = 1 click/sec
+    const DANGER_CPS = 600;    // above this, show danger styling
+    let delay = 5;             // default speed (~200 clicks/sec)
+
+    let clicking = false;
+    let busy = false;
+    let targetElement = null;
+    let savedPosition = null;
+    let clickCount = 0;
+    let lastSecond = Date.now();
+
+    // ---- timing engine: Worker, with fallback ----
+    let worker = null;
+    let useWorker = true;
+    let fallbackTimer = null;
+
+    try {
+        const workerCode = `
+            let timer = null;
+            onmessage = function(e) {
+                const { cmd, delay } = e.data;
+                if (cmd === 'start' || cmd === 'setDelay') {
+                    if (timer) clearInterval(timer);
+                    timer = setInterval(() => postMessage('tick'), delay);
+                } else if (cmd === 'stop') {
+                    if (timer) clearInterval(timer);
+                    timer = null;
+                }
+            };
+        `;
+        const blob = new Blob([workerCode], { type: 'application/javascript' });
+        worker = new Worker(URL.createObjectURL(blob));
+        worker.onmessage = (e) => { if (e.data === 'tick') performClick(); };
+    } catch (err) {
+        useWorker = false;
+        console.warn('[AiBoi Clicker] Worker blocked on this page, falling back to setInterval.');
+    }
+
+    function timerStart() {
+        if (useWorker) worker.postMessage({ cmd: 'start', delay });
+        else { clearInterval(fallbackTimer); fallbackTimer = setInterval(performClick, delay); }
+    }
+    function timerStop() {
+        if (useWorker) worker.postMessage({ cmd: 'stop' });
+        else { clearInterval(fallbackTimer); fallbackTimer = null; }
+    }
+    function timerSetDelay(d) {
+        if (useWorker) { if (clicking) worker.postMessage({ cmd: 'setDelay', delay: d }); }
+        else if (fallbackTimer) { clearInterval(fallbackTimer); fallbackTimer = setInterval(performClick, d); }
+    }
+
+    // ---- styles (2x size, pure black theme) ----
+    const fontLink = document.createElement('link');
+    fontLink.id = 'acFont';
+    fontLink.rel = 'stylesheet';
+    fontLink.href = 'https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap';
+    document.head.appendChild(fontLink);
+
+    const style = document.createElement('style');
+    style.id = 'acStyles';
+    style.textContent = `
+        #acPanel {
+            position: fixed; bottom: 20px; right: 20px; z-index: 999999;
+            width: 440px; background: #000000;
+            color: #f2f2f2; border: 1px solid rgba(255,255,255,0.12);
+            border-radius: 26px; box-shadow: 0 20px 50px rgba(0,0,0,0.65), 0 0 0 1px rgba(255,255,255,0.04);
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+            overflow: hidden;
+            animation: acSlideIn .35s ease-out;
+            transition: opacity .22s ease, transform .22s ease;
+        }
+        #acPanel.acHidden { opacity: 0; transform: scale(0.92); pointer-events: none; }
+        @keyframes acSlideIn {
+            from { opacity: 0; transform: translateY(18px) scale(0.95); }
+            to   { opacity: 1; transform: translateY(0) scale(1); }
+        }
+        #acHeader {
+            display: flex; align-items: center; justify-content: space-between;
+            padding: 18px 18px 18px 22px; cursor: move;
+            background: rgba(255,255,255,0.03);
+            border-bottom: 1px solid rgba(255,255,255,0.08);
+        }
+        #acTitleWrap { display: flex; align-items: center; gap: 12px; min-width: 0; }
+        #acDot { width: 13px; height: 13px; border-radius: 50%; background: #5a5a5d; flex: none; transition: background .3s; }
+        #acDot.acRunning { background: #fff; box-shadow: 0 0 10px rgba(255,255,255,0.85); animation: acPulse 1.1s ease-in-out infinite; }
+        #acDot.acDanger { background: #fff; box-shadow: 0 0 16px rgba(255,255,255,1); animation: acPulseFast .4s ease-in-out infinite; }
+        @keyframes acPulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: .35; transform: scale(0.75); } }
+        @keyframes acPulseFast { 0%,100% { opacity: 1; transform: scale(1.15); } 50% { opacity: .3; transform: scale(0.7); } }
+        #acTitle { font-size: 19px; font-weight: 600; letter-spacing: .2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #f5f5f5; }
+        #acHeaderBtns { display: flex; gap: 4px; flex: none; }
+        .acIconBtn {
+            background: none; border: none; color: #888; cursor: pointer;
+            font-size: 20px; width: 34px; height: 34px; border-radius: 9px;
+            display: flex; align-items: center; justify-content: center;
+            transition: background .15s, color .15s;
+        }
+        .acIconBtn:hover { background: rgba(255,255,255,0.1); color: #fff; }
+        #acBody { padding: 22px; }
+        #acWarning {
+            background: #fff; color: #000; font-weight: 700; font-size: 13px;
+            padding: 10px 14px; border-radius: 12px; margin-bottom: 16px;
+            text-align: center; line-height: 1.4; letter-spacing: .2px;
+        }
+        #acWarning.acDanger { animation: acWarnFlash .6s ease-in-out infinite; }
+        @keyframes acWarnFlash { 0%,100% { background: #fff; } 50% { background: #d8d8d8; } }
+        #acStatsRow { font-size: 16px; color: #a3a3a6; line-height: 1.7; margin-bottom: 18px; }
+        #acStatsRow b { color: #f2f2f2; font-weight: 600; }
+        #acStatsRow b#acCps.acDangerText { color: #fff; text-shadow: 0 0 10px rgba(255,255,255,0.7); }
+        .acGrid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+        .acBtn {
+            background: #161617; color: #eee; border: 1px solid rgba(255,255,255,0.1);
+            border-radius: 14px; padding: 15px 10px; font-size: 16px; font-weight: 500;
+            cursor: pointer; font-family: inherit; letter-spacing: .1px;
+            transition: background .15s, border-color .15s, transform .1s;
+        }
+        .acBtn:hover { background: #232325; border-color: rgba(255,255,255,0.25); }
+        .acBtn:active { transform: scale(0.96); }
+        #acStartStop { grid-column: 1 / span 2; font-weight: 600; background: #fff; color: #0c0c0d; border: none; padding: 17px 10px; font-size: 17px; }
+        #acStartStop:hover { background: #e6e6e6; }
+        #acStartStop.acIsRunning { background: #2a2a2c; color: #fff; border: 1px solid rgba(255,255,255,0.18); }
+        #acStartStop.acIsRunning:hover { background: #333335; }
+        #acBubble {
+            position: fixed; bottom: 20px; right: 20px; z-index: 999999;
+            width: 76px; height: 76px; border-radius: 50%;
+            background: #000; border: 1px solid rgba(255,255,255,0.18); color: #f2f2f2;
+            display: flex; align-items: center; justify-content: center;
+            cursor: pointer; font-family: 'Inter', sans-serif; font-weight: 600; font-size: 20px;
+            box-shadow: 0 10px 28px rgba(0,0,0,0.6);
+            opacity: 0; transform: scale(0.85); pointer-events: none;
+            transition: opacity .2s ease, transform .2s ease;
+        }
+        #acBubble.acShown { opacity: 1; transform: scale(1); pointer-events: auto; }
+        #acBubble:hover { background: #161617; }
+    `;
+    document.head.appendChild(style);
+
+    // ---- markup ----
+    const panel = document.createElement('div');
+    panel.id = 'acPanel';
+    panel.innerHTML = `
+        <div id="acHeader">
+            <div id="acTitleWrap">
+                <span id="acDot"></span>
+                <span id="acTitle">Mr AiBoi's Auto Clicker</span>
+            </div>
+            <div id="acHeaderBtns">
+                <button class="acIconBtn" id="acHideBtn" title="Hide">&#8211;</button>
+                <button class="acIconBtn" id="acCloseBtn" title="Close">&#10005;</button>
+            </div>
+        </div>
+        <div id="acBody">
+            <div id="acWarning">&#9888; Going above ${DANGER_CPS} clicks/sec may crash the page</div>
+            <div id="acStatsRow">
+                Status: <b id="acStatus">Idle</b><br>
+                Speed: <b id="acDelay">${delay}ms</b> &middot; ~<b id="acCps">${Math.round(1000/delay)}</b> cps<br>
+                Live: <b id="acLiveCps">0</b> clicks/sec
+            </div>
+            <div class="acGrid">
+                <button class="acBtn" id="acStartStop">&#9654; Start &middot; C</button>
+                <button class="acBtn" id="acSlower">&#9660; Slower</button>
+                <button class="acBtn" id="acFaster">&#9650; Faster</button>
+                <button class="acBtn" id="acTarget">Set Target</button>
+                <button class="acBtn" id="acHere">Click Here</button>
+            </div>
+        </div>
+    `;
+    document.body.appendChild(panel);
+
+    const bubble = document.createElement('div');
+    bubble.id = 'acBubble';
+    bubble.textContent = 'AC';
+    bubble.title = 'Show Mr AiBoi\'s Auto Clicker';
+    document.body.appendChild(bubble);
+
+    const $ = (sel) => panel.querySelector(sel);
+    const dotEl = $('#acDot');
+    const statusEl = $('#acStatus');
+    const delayEl = $('#acDelay');
+    const cpsEl = $('#acCps');
+    const liveCpsEl = $('#acLiveCps');
+    const startStopBtn = $('#acStartStop');
+    const warningEl = $('#acWarning');
+
+    function updateUI() {
+        const cps = Math.round(1000 / delay);
+        const danger = cps > DANGER_CPS;
+
+        statusEl.textContent = clicking ? 'Clicking' : 'Idle';
+        delayEl.textContent = `${delay}ms`;
+        cpsEl.textContent = cps;
+        cpsEl.classList.toggle('acDangerText', danger);
+
+        dotEl.classList.toggle('acRunning', clicking && !danger);
+        dotEl.classList.toggle('acDanger', clicking && danger);
+
+        warningEl.classList.toggle('acDanger', danger);
+
+        startStopBtn.innerHTML = clicking ? '&#9632; Stop &middot; X' : '&#9654; Start &middot; C';
+        startStopBtn.classList.toggle('acIsRunning', clicking);
+
+        const now = Date.now();
+        if (now - lastSecond >= 1000) {
+            liveCpsEl.textContent = clickCount;
+            clickCount = 0;
+            lastSecond = now;
+        }
+    }
+
+    function performClick() {
+        if (!clicking || busy) return;
+        busy = true;
+        clickCount++;
+        try {
+            if (savedPosition) {
+                const el = document.elementFromPoint(savedPosition.x, savedPosition.y);
+                if (el) el.click();
+            } else if (targetElement && document.body.contains(targetElement)) {
+                targetElement.click();
+            } else {
+                const mx = window.mouseX || window.innerWidth / 2;
+                const my = window.mouseY || window.innerHeight / 2;
+                const el = document.elementFromPoint(mx, my);
+                if (el) el.click();
+            }
+        } finally {
+            busy = false;
+        }
+    }
+
+    function startClicking() {
+        if (clicking) return;
+        clicking = true;
+        timerStart();
+        updateUI();
+    }
+    function stopClicking() {
+        if (!clicking) return;
+        timerStop();
+        clicking = false;
+        updateUI();
+    }
+    function toggleClicking() { clicking ? stopClicking() : startClicking(); }
+
+    function setDelay(newDelay) {
+        delay = Math.min(MAX_DELAY, Math.max(MIN_DELAY, newDelay));
+        timerSetDelay(delay);
+        updateUI();
+    }
+    function faster() {
+        if (delay <= 10) setDelay(delay - 1);
+        else if (delay <= 50) setDelay(delay - 5);
+        else setDelay(delay - 10);
+    }
+    function slower() {
+        if (delay <= 10) setDelay(delay + 1);
+        else if (delay <= 50) setDelay(delay + 5);
+        else setDelay(delay + 10);
+    }
+    function recordPosition() {
+        if (window.mouseX === undefined) return;
+        savedPosition = { x: window.mouseX, y: window.mouseY };
+        targetElement = null;
+    }
+    function selectElement() {
+        const handler = (e) => {
+            targetElement = e.target;
+            savedPosition = null;
+            document.removeEventListener('click', handler, true);
+        };
+        document.addEventListener('click', handler, true);
+    }
+
+    // ---- buttons ----
+    startStopBtn.addEventListener('click', toggleClicking);
+    $('#acFaster').addEventListener('click', faster);
+    $('#acSlower').addEventListener('click', slower);
+    $('#acTarget').addEventListener('click', selectElement);
+    $('#acHere').addEventListener('click', recordPosition);
+
+    $('#acHideBtn').addEventListener('click', () => {
+        panel.classList.add('acHidden');
+        bubble.classList.add('acShown');
+    });
+    bubble.addEventListener('click', () => {
+        bubble.classList.remove('acShown');
+        panel.classList.remove('acHidden');
+    });
+    $('#acCloseBtn').addEventListener('click', cleanup);
+
+    // ---- drag (header only) ----
+    let dragging = false, offX = 0, offY = 0;
+    const header = $('#acHeader');
+    function dragStart(e) {
+        if (e.target.closest('.acIconBtn')) return;
+        dragging = true;
+        const rect = panel.getBoundingClientRect();
+        offX = e.clientX - rect.left;
+        offY = e.clientY - rect.top;
+        panel.style.right = 'auto';
+        panel.style.bottom = 'auto';
+        document.addEventListener('mousemove', dragMove);
+        document.addEventListener('mouseup', dragEnd);
+    }
+    function dragMove(e) {
+        if (!dragging) return;
+        let x = e.clientX - offX;
+        let y = e.clientY - offY;
+        x = Math.max(0, Math.min(window.innerWidth - panel.offsetWidth, x));
+        y = Math.max(0, Math.min(window.innerHeight - panel.offsetHeight, y));
+        panel.style.left = x + 'px';
+        panel.style.top = y + 'px';
+    }
+    function dragEnd() {
+        dragging = false;
+        document.removeEventListener('mousemove', dragMove);
+        document.removeEventListener('mouseup', dragEnd);
+    }
+    header.addEventListener('mousedown', dragStart);
+
+    // ---- mouse tracking ----
+    function mouseMoveHandler(e) {
+        window.mouseX = e.clientX;
+        window.mouseY = e.clientY;
+    }
+    document.addEventListener('mousemove', mouseMoveHandler);
+
+    // ---- keyboard shortcuts ----
+    function keyHandler(e) {
+        switch (e.key.toLowerCase()) {
+            case 'c': startClicking(); e.preventDefault(); break;
+            case 'x': stopClicking(); e.preventDefault(); break;
+            case 'arrowup': faster(); e.preventDefault(); break;
+            case 'arrowdown': slower(); e.preventDefault(); break;
+        }
+    }
+    document.addEventListener('keydown', keyHandler);
+
+    // ---- cosmetic refresh loop ----
+    const uiInterval = setInterval(updateUI, 100);
+    updateUI();
+
+    // ---- teardown ----
+    function cleanup() {
+        stopClicking();
+        if (useWorker && worker) worker.terminate();
+        clearInterval(uiInterval);
+        document.removeEventListener('mousemove', mouseMoveHandler);
+        document.removeEventListener('keydown', keyHandler);
+        document.removeEventListener('mousemove', dragMove);
+        document.removeEventListener('mouseup', dragEnd);
+        panel.remove();
+        bubble.remove();
+        style.remove();
+        fontLink.remove();
+        window.__acCleanup = null;
+    }
+    window.__acCleanup = cleanup;
+
+    console.log("%cMr AiBoi's Auto Clicker v2 loaded — C to start, X to stop", 'color:#ccc; font-weight:600;');
+})();
